@@ -13,16 +13,23 @@ import json
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 REQUIRED_CSV_COLUMNS = frozenset({"date", "host", "used_gb", "total_gb", "inode_pct"})
 SUPPORTED_RULE_TYPES = frozenset(
     {"utilization_pct", "daily_growth_gb", "days_to_full", "inode_divergence"}
 )
+ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
+MAX_DECIMAL_EXPONENT = 100
+MAX_DECIMAL_SIG_DIGITS = 100
+EXACT_DECIMAL_PRECISION = 500
+MAX_RULE_INT = 10**9
 
 
 class ConfigError(ValueError):
@@ -55,33 +62,80 @@ class Alert:
 
 
 def format_number(value: Decimal) -> str:
-    """Format a Decimal without unnecessary trailing zeros or scientific notation."""
-    if value == value.to_integral_value():
-        return str(int(value))
-    return format(value.normalize(), "f")
+    """Format a Decimal without unnecessary trailing zeros, rounding, or scientific notation."""
+    if value.is_zero():
+        return "0"
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
 
 
-def rule_id_sort_key(rule_id: str) -> tuple[int, int, str]:
-    """Sort purely numeric string IDs numerically (e.g. '2' before '10'), then lexicographically."""
+def rule_id_sort_key(rule_id: str) -> tuple[int, int, str, str]:
+    """Sort purely ASCII numeric string IDs numerically (e.g. '2' before '10'), then lexicographically."""
     stripped = rule_id.strip()
     if stripped.isascii() and stripped.isdigit():
-        return (0, int(stripped), stripped)
-    return (1, 0, stripped)
+        normalized = stripped.lstrip("0") or "0"
+        return (0, len(normalized), normalized, stripped)
+    return (1, 0, "", stripped)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ConfigError(f"Non-standard JSON constant is not allowed: {token}")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ConfigError(f"Duplicate JSON key detected: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _normalize_bounded_decimal(value: Decimal, field_name: str) -> Decimal:
+    if not value.is_finite():
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if value.is_zero():
+        return Decimal(0)
+
+    sign, digits, exp = value.as_tuple()
+    assert isinstance(exp, int)
+    end = len(digits)
+    while end > 1 and digits[end - 1] == 0:
+        end -= 1
+    if end != len(digits):
+        exp += len(digits) - end
+        digits = digits[:end]
+
+    if len(digits) > MAX_DECIMAL_SIG_DIGITS:
+        raise ValueError(f"{field_name} exceeds maximum precision of {MAX_DECIMAL_SIG_DIGITS} digits")
+    adjusted = exp + len(digits) - 1
+    if abs(adjusted) > MAX_DECIMAL_EXPONENT or abs(exp) > MAX_DECIMAL_EXPONENT:
+        raise ValueError(f"{field_name} magnitude is out of supported range")
+    return Decimal((sign, digits, exp))
 
 
 def _parse_decimal(raw: Any, field_name: str) -> Decimal:
-    if isinstance(raw, bool):
-        raise ValueError(f"{field_name} must be a number, got boolean")
-    text = str(raw).strip()
-    if not text:
-        raise ValueError(f"{field_name} is empty")
-    try:
-        value = Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field_name} is not a valid number: {raw!r}") from exc
-    if not value.is_finite():
-        raise ValueError(f"{field_name} must be finite, got {raw!r}")
-    return value
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float, Decimal)):
+        raise ValueError(f"{field_name} must be a number, got {type(raw).__name__}")
+    if isinstance(raw, Decimal):
+        value = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            raise ValueError(f"{field_name} is empty")
+        if "_" in text:
+            raise ValueError(f"{field_name} is not a valid number: {raw!r}")
+        try:
+            value = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError(f"{field_name} is not a valid number: {raw!r}") from exc
+    return _normalize_bounded_decimal(value, field_name)
 
 
 def _parse_int(raw: Any, field_name: str, *, min_value: int = 1) -> int:
@@ -89,14 +143,22 @@ def _parse_int(raw: Any, field_name: str, *, min_value: int = 1) -> int:
         raise ValueError(f"{field_name} must be an integer, got boolean")
     if isinstance(raw, int):
         value = raw
+    elif isinstance(raw, Decimal):
+        normalized = _normalize_bounded_decimal(raw, field_name)
+        exp = normalized.as_tuple().exponent
+        if not isinstance(exp, int) or exp < 0:
+            raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+        value = int(normalized)
     elif isinstance(raw, float) and raw.is_integer():
         value = int(raw)
-    elif isinstance(raw, str) and re.fullmatch(r"[+-]?[0-9]+", raw.strip()):
+    elif isinstance(raw, str) and ASCII_INT_RE.fullmatch(raw.strip()):
         value = int(raw.strip())
     else:
         raise ValueError(f"{field_name} must be an integer, got {raw!r}")
     if value < min_value:
         raise ValueError(f"{field_name} must be >= {min_value}, got {value}")
+    if value > MAX_RULE_INT:
+        raise ValueError(f"{field_name} must be <= {MAX_RULE_INT}, got {value}")
     return value
 
 
@@ -108,8 +170,15 @@ def load_rules(rules_path: Path) -> list[dict[str, Any]]:
         raise ConfigError(f"Could not read rules file {rules_path}: {exc}") from exc
 
     try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        data = json.loads(
+            raw_text,
+            parse_float=Decimal,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except ConfigError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ConfigError(f"Invalid JSON in rules file {rules_path}: {exc}") from exc
 
     if not isinstance(data, list):
@@ -144,12 +213,16 @@ def load_rules(rules_path: Path) -> list[dict[str, Any]]:
 
         if not rule_id:
             raise ConfigError(f"Rule at index {idx} has an empty 'id'.")
+        if _has_control_chars(rule_id):
+            raise ConfigError(f"Rule at index {idx} has control characters in 'id'.")
         if rule_id in seen_ids:
             raise ConfigError(f"Duplicate rule id detected: {rule_id!r}")
         seen_ids.add(rule_id)
 
         if not host:
             raise ConfigError(f"Rule {rule_id!r} has an empty 'host'.")
+        if _has_control_chars(host):
+            raise ConfigError(f"Rule {rule_id!r} has control characters in 'host'.")
         if rule_type not in SUPPORTED_RULE_TYPES:
             raise ConfigError(f"Rule {rule_id!r} has unsupported type: {rule_type!r}")
 
@@ -223,6 +296,14 @@ def load_snapshots(
                     f"CSV file {csv_path} is missing required columns: {', '.join(sorted(missing_cols))}"
                 )
 
+            duplicate_required = sorted(
+                col for col in REQUIRED_CSV_COLUMNS if header_row.count(col) > 1
+            )
+            if duplicate_required:
+                raise ConfigError(
+                    f"CSV file {csv_path} has duplicate required columns: {', '.join(duplicate_required)}"
+                )
+
             col_idx = {name: header_row.index(name) for name in REQUIRED_CSV_COLUMNS}
             deduped: dict[tuple[str, date], Snapshot] = {}
 
@@ -243,6 +324,10 @@ def load_snapshots(
                     host = raw_row[col_idx["host"]].strip()
                     if not host:
                         raise ValueError("host is empty")
+                    if _has_control_chars(host):
+                        raise ValueError("host contains control characters")
+                    if not ISO_DATE_RE.fullmatch(day_str):
+                        raise ValueError(f"date must be YYYY-MM-DD, got {day_str!r}")
                     day = date.fromisoformat(day_str)
                     used_gb = _parse_decimal(raw_row[col_idx["used_gb"]], "used_gb")
                     total_gb = _parse_decimal(raw_row[col_idx["total_gb"]], "total_gb")
@@ -287,23 +372,25 @@ def load_snapshots(
 def _eval_utilization_pct(rule: dict[str, Any], snapshots: Sequence[Snapshot]) -> list[Alert]:
     threshold: Decimal = rule["threshold_pct"]
     hysteresis: Decimal = rule["hysteresis_pct"]
-    reset_threshold = threshold - hysteresis
     message = f"utilization_pct >= {format_number(threshold)}%"
 
     alerts: list[Alert] = []
     active = False
     hundred = Decimal(100)
 
-    for snap in snapshots:
-        # Cross-multiply by total_gb (> 0) for exact comparison with zero division rounding error.
-        lhs = snap.used_gb * hundred
-        if not active:
-            if lhs >= threshold * snap.total_gb:
-                alerts.append(Alert(snap.day, rule["id"], rule["host"], message))
-                active = True
-        else:
-            if lhs < reset_threshold * snap.total_gb:
-                active = False
+    with localcontext() as ctx:
+        ctx.prec = EXACT_DECIMAL_PRECISION
+        reset_threshold = threshold - hysteresis
+        for snap in snapshots:
+            # Cross-multiply by total_gb (> 0) for exact comparison with zero division rounding error.
+            lhs = snap.used_gb * hundred
+            if not active:
+                if lhs >= threshold * snap.total_gb:
+                    alerts.append(Alert(snap.day, rule["id"], rule["host"], message))
+                    active = True
+            else:
+                if lhs < reset_threshold * snap.total_gb:
+                    active = False
 
     return alerts
 
@@ -317,26 +404,28 @@ def _eval_daily_growth_gb(rule: dict[str, Any], snapshots: Sequence[Snapshot]) -
     streak = 0
     streak_active = False
 
-    for idx in range(1, len(snapshots)):
-        prev = snapshots[idx - 1]
-        curr = snapshots[idx]
-        day_gap = (curr.day - prev.day).days
+    with localcontext() as ctx:
+        ctx.prec = EXACT_DECIMAL_PRECISION
+        for idx in range(1, len(snapshots)):
+            prev = snapshots[idx - 1]
+            curr = snapshots[idx]
+            day_gap = (curr.day - prev.day).days
 
-        if day_gap != 1:
-            # A missing calendar day breaks consecutive-day growth streaks.
-            streak = 0
-            streak_active = False
-            continue
+            if day_gap != 1:
+                # A missing calendar day breaks consecutive-day growth streaks.
+                streak = 0
+                streak_active = False
+                continue
 
-        delta = curr.used_gb - prev.used_gb
-        if delta >= min_delta:
-            streak += 1
-            if streak >= streak_days and not streak_active:
-                alerts.append(Alert(curr.day, rule["id"], rule["host"], message))
-                streak_active = True
-        else:
-            streak = 0
-            streak_active = False
+            delta = curr.used_gb - prev.used_gb
+            if delta >= min_delta:
+                streak += 1
+                if streak >= streak_days and not streak_active:
+                    alerts.append(Alert(curr.day, rule["id"], rule["host"], message))
+                    streak_active = True
+            else:
+                streak = 0
+                streak_active = False
 
     return alerts
 
@@ -350,28 +439,27 @@ def _eval_days_to_full(rule: dict[str, Any], snapshots: Sequence[Snapshot]) -> l
     active = False
     zero = Decimal(0)
 
-    for idx in range(len(snapshots)):
-        if idx < lookback:
-            continue
+    with localcontext() as ctx:
+        ctx.prec = EXACT_DECIMAL_PRECISION
+        for idx in range(lookback, len(snapshots)):
+            start = snapshots[idx - lookback]
+            curr = snapshots[idx]
+            elapsed_days = Decimal((curr.day - start.day).days)
+            total_growth = curr.used_gb - start.used_gb
 
-        start = snapshots[idx - lookback]
-        curr = snapshots[idx]
-        elapsed_days = Decimal((curr.day - start.day).days)
-        total_growth = curr.used_gb - start.used_gb
+            condition_met = False
+            if total_growth > zero and elapsed_days > zero:
+                remaining_gb = max(zero, curr.total_gb - curr.used_gb)
+                # avg_daily_growth = total_growth / elapsed_days
+                # remaining_gb / avg_daily_growth <= max_days_left
+                # <=> remaining_gb * elapsed_days <= max_days_left * total_growth
+                condition_met = (remaining_gb * elapsed_days) <= (max_days_left * total_growth)
 
-        condition_met = False
-        if total_growth > zero and elapsed_days > zero:
-            remaining_gb = max(zero, curr.total_gb - curr.used_gb)
-            # avg_daily_growth = total_growth / elapsed_days
-            # remaining_gb / avg_daily_growth <= max_days_left
-            # <=> remaining_gb * elapsed_days <= max_days_left * total_growth
-            condition_met = (remaining_gb * elapsed_days) <= (max_days_left * total_growth)
-
-        if condition_met and not active:
-            alerts.append(Alert(curr.day, rule["id"], rule["host"], message))
-            active = True
-        elif not condition_met:
-            active = False
+            if condition_met and not active:
+                alerts.append(Alert(curr.day, rule["id"], rule["host"], message))
+                active = True
+            elif not condition_met:
+                active = False
 
     return alerts
 
@@ -384,17 +472,21 @@ def _eval_inode_divergence(rule: dict[str, Any], snapshots: Sequence[Snapshot]) 
     prev_was_below: bool | None = None
     hundred = Decimal(100)
 
-    for snap in snapshots:
-        # inode_pct - (used_gb / total_gb * 100) >= min_gap
-        # <=> (inode_pct - min_gap) * total_gb >= used_gb * 100
-        is_above_or_equal = (snap.inode_pct - min_gap) * snap.total_gb >= (snap.used_gb * hundred)
+    with localcontext() as ctx:
+        ctx.prec = EXACT_DECIMAL_PRECISION
+        for snap in snapshots:
+            # inode_pct - (used_gb / total_gb * 100) >= min_gap
+            # <=> (inode_pct - min_gap) * total_gb >= used_gb * 100
+            is_above_or_equal = (snap.inode_pct - min_gap) * snap.total_gb >= (
+                snap.used_gb * hundred
+            )
 
-        if is_above_or_equal:
-            if prev_was_below is True:
-                alerts.append(Alert(snap.day, rule["id"], rule["host"], message))
-            prev_was_below = False
-        else:
-            prev_was_below = True
+            if is_above_or_equal:
+                if prev_was_below is True:
+                    alerts.append(Alert(snap.day, rule["id"], rule["host"], message))
+                prev_was_below = False
+            else:
+                prev_was_below = True
 
     return alerts
 

@@ -120,6 +120,46 @@ class TestUtilizationPctRule(unittest.TestCase):
             ],
         )
 
+    def test_high_precision_decimal_beyond_28_digits(self) -> None:
+        threshold = "85.0000000000000000000000000001"
+        snaps = [
+            make_snap("2026-09-01", used="85", total=100),  # strictly below threshold
+            make_snap("2026-09-02", used=threshold, total=100),  # exact match -> FIRES
+            make_snap("2026-09-03", used="82.0000000000000000000000000001", total=100),  # exact reset -> stays active
+            make_snap("2026-09-04", used="82", total=100),  # strictly below reset -> rearms
+            make_snap("2026-09-05", used=threshold, total=100),  # FIRES again
+        ]
+        fired = alerts.evaluate_all(
+            {"srv-01": snaps}, [self._rule(threshold=threshold, hysteresis="3")]
+        )
+        self.assertEqual(
+            [a.format_line() for a in fired],
+            [
+                f"2026-09-02  1  srv-01  utilization_pct >= {threshold}%",
+                f"2026-09-05  1  srv-01  utilization_pct >= {threshold}%",
+            ],
+        )
+
+    def test_hysteresis_greater_than_threshold_never_resets(self) -> None:
+        snaps = [
+            make_snap("2026-09-01", used=800, total=1000),  # fires
+            make_snap("2026-09-02", used=0, total=1000),  # 0% is not < -10%
+            make_snap("2026-09-03", used=900, total=1000),  # still active
+        ]
+        fired = alerts.evaluate_all(
+            {"srv-01": snaps}, [self._rule(threshold="80", hysteresis="90")]
+        )
+        self.assertEqual([a.day.isoformat() for a in fired], ["2026-09-01"])
+
+    def test_disk_resize_uses_each_day_total_gb(self) -> None:
+        snaps = [
+            make_snap("2026-09-01", used=850, total=1000),  # 85% -> fires
+            make_snap("2026-09-02", used=850, total=2000),  # resized -> 42.5% -> resets
+            make_snap("2026-09-03", used=1700, total=2000),  # 85% -> fires again
+        ]
+        fired = alerts.evaluate_all({"srv-01": snaps}, [self._rule()])
+        self.assertEqual([a.day.isoformat() for a in fired], ["2026-09-01", "2026-09-03"])
+
 
 class TestDailyGrowthGbRule(unittest.TestCase):
     def _rule(self, min_delta: str = "40", streak_days: int = 2) -> dict:
@@ -194,6 +234,18 @@ class TestDailyGrowthGbRule(unittest.TestCase):
                 "2026-09-08  2  srv-01  daily_growth_gb >= 0.3GB (1d)",
             ],
         )
+
+    def test_leap_year_and_year_boundary_consecutive_days(self) -> None:
+        snaps = [
+            make_snap("2024-02-28", used=100),
+            make_snap("2024-02-29", used=140),  # +40 (streak 1)
+            make_snap("2024-03-01", used=180),  # +40 (streak 2 -> FIRES)
+            make_snap("2026-12-30", used=200),
+            make_snap("2026-12-31", used=250),  # +50 (streak 1)
+            make_snap("2027-01-01", used=300),  # +50 (streak 2 -> FIRES)
+        ]
+        fired = alerts.evaluate_all({"srv-01": snaps}, [self._rule()])
+        self.assertEqual([a.day.isoformat() for a in fired], ["2024-03-01", "2027-01-01"])
 
 
 class TestDaysToFullRule(unittest.TestCase):
@@ -298,6 +350,16 @@ class TestDaysToFullRule(unittest.TestCase):
             [a.format_line() for a in fired],
             ["2026-09-03  3  srv-01  days_to_full <= 0d (1d)"],
         )
+
+    def test_rearms_when_days_left_exceeds_max_without_negative_growth(self) -> None:
+        snaps = [
+            make_snap("2026-09-01", used=900, total=1000),
+            make_snap("2026-09-02", used=920, total=1000),  # g=20, rem=80 -> 4d <= 5 -> FIRES
+            make_snap("2026-09-03", used=921, total=1000),  # g=1, rem=79 -> 79d > 5 -> resets
+            make_snap("2026-09-04", used=941, total=1000),  # g=20, rem=59 -> 2.95d <= 5 -> FIRES again
+        ]
+        fired = alerts.evaluate_all({"srv-01": snaps}, [self._rule(lookback=1, max_days="5")])
+        self.assertEqual([a.day.isoformat() for a in fired], ["2026-09-02", "2026-09-04"])
 
 
 class TestInodeDivergenceRule(unittest.TestCase):
@@ -430,6 +492,7 @@ class TestDataLoadingSortingAndCLI(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0)
             self.assertEqual(res.stdout, "")
+            self.assertEqual(res.stderr, "")
 
     def test_bom_crlf_extra_reordered_columns_quoted_spaces_and_leading_blank_line(self) -> None:
         csv_bytes = (
@@ -490,15 +553,22 @@ class TestDataLoadingSortingAndCLI(unittest.TestCase):
         bad_rule_sets = [
             {},  # not a list
             ["not-an-object"],
+            [{"id": "1", "host": "srv-a"}],  # missing common key 'type'
             [{"id": None, "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3}],
             [{"id": True, "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3}],
+            [{"id": "   ", "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3}],
             [{"id": "1", "host": None, "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3}],
+            [{"id": "1", "host": "   ", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3}],
+            [{"id": "1", "host": "srv-a", "type": 123}],
             [{"id": "1", "host": "srv-a", "type": "unknown_rule"}],
+            [{"id": "1", "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85}],  # missing hysteresis_pct
             [
                 {"id": "1", "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3},
                 {"id": 1, "host": "srv-b", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": 3},
             ],
             [{"id": "1", "host": "srv-a", "type": "utilization_pct", "threshold_pct": 0, "hysteresis_pct": 3}],
+            [{"id": "1", "host": "srv-a", "type": "utilization_pct", "threshold_pct": 85, "hysteresis_pct": -1}],
+            [{"id": "1", "host": "srv-a", "type": "daily_growth_gb", "min_delta_gb": -1, "streak_days": 1}],
             [{"id": "1", "host": "srv-a", "type": "daily_growth_gb", "min_delta_gb": 10, "streak_days": 0}],
             [{"id": "1", "host": "srv-a", "type": "days_to_full", "lookback_days": 2, "max_days_left": -1}],
         ]
@@ -564,6 +634,7 @@ class TestDataLoadingSortingAndCLI(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stderr, "")
         self.assertEqual(
             res.stdout.strip().splitlines(),
             [
@@ -572,6 +643,169 @@ class TestDataLoadingSortingAndCLI(unittest.TestCase):
                 "2026-09-06  3  db-prod-01   days_to_full <= 5d (4d)",
                 "2026-09-08  4  app-node-02  inode_divergence >= 25%",
             ],
+        )
+
+    def test_security_and_malformed_json_rules_rejected(self) -> None:
+        raw_bad_payloads = [
+            '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":NaN,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":Infinity,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":-Infinity,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":85,"threshold_pct":50,"hysteresis_pct":1}]',
+            '[{"id":"1\\n2026-09-02  9  evil","host":"a","type":"utilization_pct","threshold_pct":85,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a\\x1b[31m","type":"utilization_pct","threshold_pct":85,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":1e-400,"hysteresis_pct":1}]',
+            '[{"id":"1","host":"a","type":"daily_growth_gb","min_delta_gb":"1e10000","streak_days":1}]',
+            '[{"id":"1","host":"a","type":"daily_growth_gb","min_delta_gb":"1_000","streak_days":1}]',
+            '[{"id":"1","host":"a","type":"daily_growth_gb","min_delta_gb":10,"streak_days":2.0000000000000000000000000001}]',
+            '[{"id":"1","host":"a","type":"daily_growth_gb","min_delta_gb":10,"streak_days":1000000001}]',
+            '[{"id":"1","a":' + ("9" * 5000) + "}]",
+            ("[" * 20000) + ("]" * 20000),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            rules_path = Path(tmp) / "rules.json"
+            for payload in raw_bad_payloads:
+                rules_path.write_text(payload, encoding="utf-8")
+                with self.assertRaises(alerts.ConfigError, msg=f"Expected ConfigError for {payload[:80]!r}"):
+                    alerts.load_rules(rules_path)
+
+            # Valid JSON high-precision float stays exact (not truncated via IEEE-754 float).
+            rules_path.write_text(
+                '[{"id":"1","host":"a","type":"utilization_pct","threshold_pct":85.12345678901234567890,"hysteresis_pct":1}]',
+                encoding="utf-8",
+            )
+            loaded = alerts.load_rules(rules_path)
+            self.assertEqual(loaded[0]["threshold_pct"], Decimal("85.1234567890123456789"))
+
+            # Bundled rules.json loads all 4 supported rule types cleanly.
+            bundled = alerts.load_rules(PROJECT_ROOT / "rules.json")
+            self.assertEqual(
+                [r["type"] for r in bundled],
+                ["utilization_pct", "daily_growth_gb", "days_to_full", "inode_divergence"],
+            )
+
+    def test_security_and_invalid_csv_rows_handled_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # Duplicate required header -> ConfigError
+            dup_hdr = tmp_dir / "dup_hdr.csv"
+            dup_hdr.write_text("date,host,used_gb,total_gb,inode_pct,used_gb\n", encoding="utf-8")
+            with self.assertRaises(alerts.ConfigError):
+                alerts.load_snapshots(dup_hdr, warnings_out=io.StringIO())
+
+            # Empty and whitespace-only CSV -> ConfigError
+            empty_csv = tmp_dir / "empty.csv"
+            empty_csv.write_text("   \n\t\n", encoding="utf-8")
+            with self.assertRaises(alerts.ConfigError):
+                alerts.load_snapshots(empty_csv, warnings_out=io.StringIO())
+
+            # NUL byte CSV: raises ConfigError on Python <3.11 or skips row with warning on 3.11+.
+            nul_csv = tmp_dir / "nul.csv"
+            nul_csv.write_bytes(b"date,host,used_gb,total_gb,inode_pct\n2026-09-01,\x00a,10,100,50\n")
+            nul_warnings = io.StringIO()
+            try:
+                nul_snaps = alerts.load_snapshots(nul_csv, warnings_out=nul_warnings)
+            except alerts.ConfigError:
+                pass
+            else:
+                self.assertEqual(nul_snaps, {})
+                self.assertIn("control characters", nul_warnings.getvalue())
+
+            # Row-level invalid/malicious values skipped with warnings; valid rows kept.
+            mixed_csv = tmp_dir / "mixed.csv"
+            mixed_csv.write_text(
+                "date,host,used_gb,total_gb,inode_pct\n"
+                '2026-09-01,"srv\nfake",10,100,50\n'
+                "2026-09-01,srv\x1b[31m,10,100,50\n"
+                "2026-09-01,srv-a,NaN,100,50\n"
+                "2026-09-01,srv-a,Infinity,100,50\n"
+                "2026-09-01,srv-a,1_000,1000,50\n"
+                "2026-09-01,srv-a,1e10000,1000,50\n"
+                "2026-09-01,srv-a,1e-10000,1000,50\n"
+                "2026-09-01,srv-a,1e1000000000,1000,50\n"
+                "2026-09-01,srv-a,-1,100,50\n"
+                "2026-09-01,srv-a,10,100,-0.1\n"
+                "2026-09-01,srv-a,10,100,100.1\n"
+                "2026-02-29,srv-a,10,100,50\n"
+                "20260901,srv-a,10,100,50\n"
+                "2026-W36-1,srv-a,10,100,50\n"
+                "2024-02-29,srv-ok,-0.0,100,0\n"
+                "2024-03-01,srv-ok,100,100,100\n",
+                encoding="utf-8",
+            )
+            warnings = io.StringIO()
+            snaps = alerts.load_snapshots(mixed_csv, warnings_out=warnings)
+            self.assertEqual(list(snaps.keys()), ["srv-ok"])
+            self.assertEqual(len(snaps["srv-ok"]), 2)
+            self.assertEqual(snaps["srv-ok"][0].used_gb, Decimal(0))
+            self.assertEqual(snaps["srv-ok"][0].inode_pct, Decimal(0))
+            self.assertEqual(snaps["srv-ok"][1].inode_pct, Decimal(100))
+            self.assertIn("control characters", warnings.getvalue())
+            self.assertIn("YYYY-MM-DD", warnings.getvalue())
+
+    def test_header_only_csv_and_huge_numeric_rule_id_sort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hdr_csv = Path(tmp) / "hdr.csv"
+            rules_path = Path(tmp) / "rules.json"
+            hdr_csv.write_text("date,host,used_gb,total_gb,inode_pct\n", encoding="utf-8")
+            rules_path.write_text("[]", encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, str(PROJECT_ROOT / "alerts.py"), str(hdr_csv), str(rules_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, "")
+            self.assertEqual(res.stderr, "")
+
+        huge_id = "9" * 5000
+        ids = [huge_id, "r1", "10", "2", "1", "01", "00", "0"]
+        ids.sort(key=alerts.rule_id_sort_key)
+        self.assertEqual(ids, ["0", "00", "01", "1", "2", "10", huge_id, "r1"])
+
+    def test_cli_directory_help_and_bad_arg_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_rules = Path(tmp) / "empty.json"
+            empty_rules.write_text("[]", encoding="utf-8")
+            dir_res = subprocess.run(
+                [sys.executable, str(PROJECT_ROOT / "alerts.py"), tmp, str(empty_rules)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dir_res.returncode, 1)
+            self.assertEqual(dir_res.stdout, "")
+            self.assertTrue(dir_res.stderr.strip())
+
+        for extra_args in ([], ["only_one.csv"], ["a.csv", "b.json", "extra"]):
+            bad_res = subprocess.run(
+                [sys.executable, str(PROJECT_ROOT / "alerts.py"), *extra_args],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_res.returncode, 2)
+
+        help_res = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "alerts.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("disk_usage_csv", help_res.stdout)
+
+    def test_format_number_edge_cases(self) -> None:
+        self.assertEqual(alerts.format_number(Decimal("0")), "0")
+        self.assertEqual(alerts.format_number(Decimal("-0.0")), "0")
+        self.assertEqual(alerts.format_number(Decimal("100.00")), "100")
+        self.assertEqual(alerts.format_number(Decimal("85.50")), "85.5")
+        self.assertEqual(alerts.format_number(Decimal("1e5")), "100000")
+        self.assertEqual(alerts.format_number(Decimal("1e-10")), "0.0000000001")
+        self.assertEqual(
+            alerts.format_number(Decimal("1" + "0" * 28 + ".50")),
+            "1" + "0" * 28 + ".5",
         )
 
 

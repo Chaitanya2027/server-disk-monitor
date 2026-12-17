@@ -10,22 +10,28 @@ Requires Python 3.9+ (standard library only; no `pip install` needed).
 # Run the alert engine
 python alerts.py disk_usage.csv rules.json
 
-# Run the automated test suite (28 unit + end-to-end CLI tests)
+# Run the automated test suite (38 unit + end-to-end CLI tests)
 python -m unittest discover -s tests -v
 ```
 
 ## Key Design Decisions
 
-- **Exact Arithmetic**: Uses `decimal.Decimal` cross-multiplication (`used_gb * 100 >= threshold_pct * total_gb`, etc.) to prevent IEEE-754 float drift at exact thresholds, hysteresis reset boundaries, and `days_to_full` ratios.
-- **Resilient CSV Parsing**: Strips optional whitespace around headers/values (including spaced quoted fields via `skipinitialspace=True`), supports UTF-8 BOM, CRLF, and extra/reordered columns, skips invalid rows with `stderr` warnings, and keeps the latest row on duplicate `(host, date)` entries.
-- **Date Gaps & Ordering**: Missing calendar days break consecutive `daily_growth_gb` streaks; `days_to_full` divides window growth by actual elapsed calendar days across `lookback_days` transitions; `inode_divergence` detects rising-edge crossings from the previous recorded snapshot. State is isolated per rule `id`, and output sorts by `(date, natural_rule_id)` (`"2"` before `"10"`).
+- **Exact Arithmetic**: Uses `decimal.Decimal` cross-multiplication (`used_gb * 100 >= threshold_pct * total_gb`, etc.) inside a 500-digit `localcontext` with strict magnitude/precision bounds to prevent IEEE-754 float drift, silent 28-digit Decimal rounding, overflow, and DoS.
+- **Resilient & Strict Parsing**: `json.loads` uses `parse_float=Decimal` and rejects `NaN`/`Infinity`, duplicate keys, deeply nested/huge JSON, and control characters. CSV parsing strips optional whitespace (including spaced quoted fields via `skipinitialspace=True`), enforces `YYYY-MM-DD`, rejects duplicate required columns and malformed files (`ConfigError`), skips bad rows with `stderr` warnings, and keeps the latest row on duplicate `(host, date)`.
+- **Date Gaps & Ordering**: Missing calendar days break `daily_growth_gb` streaks; `days_to_full` normalizes growth by elapsed calendar days across `lookback_days` transitions; `inode_divergence` detects rising-edge crossings from the previous recorded snapshot. State is isolated per rule `id`, and output sorts by `(date, numeric_rule_id)` (`"2"` before `"10"`, without `int()` digit-limit crashes).
 
 ## AI Assistant Usage
 
-- **Prompts in Brief**: (1) Summarized the build brief to define CLI scope, state transitions, and exact output strings; (2) generated the initial `alerts.py`, sample files, and `unittest` suite; (3) audited the implementation line-by-line for CSV/JSON/precision edge cases; (4) cross-checked all files and output formatting directly against the PDF brief.
+- **Tools Used**: ChatGPT (initial brainstorming), Gemini (plan review & initial code), and Google Antigravity (testing, end-to-end audit, hardening, and PDF verification).
+- **Prompts in Brief** (cleaned up for clarity):
+  1. *"Read this assessment brief and tell me what actually needs to be built, what the rules mean, and how to keep it simple."* (ChatGPT)
+  2. *"Check whether ChatGPT's plan misses anything from the brief, and give me the folder structure and initial code."* (Gemini)
+  3. *"Run and audit the project for edge cases like out-of-order dates, bad CSV rows, precision issues, and rule sorting, and add tests."* (Antigravity)
+  4. *"Check if everything matches the PDF brief's exact output format and requirements, and fix any mismatches."* (Antigravity)
+  5. *"Do a full end-to-end audit covering bugs, input validation, security, error handling, accuracy, quality, performance, testing, CLI, and docs; fix genuine issues without changing intended behavior."* (Antigravity)
 
 ## What the AI Got Wrong & What I Changed
 
-- **Invented Pipe Output & False CSV-Spacing Claim**: The earlier AI version printed ` | ` pipe delimiters (`2026-09-03 | 1 | ...`) instead of the brief's space-aligned columns, and falsely claimed the brief's CSV had spaces after commas. Updated `Alert.format_line()` / `format_alerts()` to match the PDF's space-aligned layout, aligned `disk_usage.csv`, and corrected this README.
-- **Unhandled Corrupt-File & JSON-Type Edge Cases**: Initial parsing caught only `OSError` (crashing on invalid UTF-8 `UnicodeDecodeError` or NUL-byte `csv.Error`), coerced JSON `null`/`bool` values via `str()`, and used `.isdigit()` without `.isascii()` (which crashes `int()` on Unicode digits like `"²"`). Added strict type checks, ASCII digit checks, `skipinitialspace=True`, `reader.line_num` warning accuracy, and `ConfigError` wrapping.
-- **Initial Plan Gaps (Float Division, Duplicates & Lookback)**: Replaced floating-point division with `Decimal` cross-multiplication, downgraded row-level CSV errors/duplicates to `stderr` warnings so valid hosts still evaluate, enforced `lookback_days` minimum transitions, and added numeric-aware rule ID sorting.
+- **Invented Pipe Output & False CSV-Spacing Claim**: The earlier AI version printed ` | ` pipe delimiters instead of the brief's space-aligned columns and falsely claimed the brief's CSV had spaces after commas. Updated `Alert.format_line()` / `format_alerts()`, aligned `disk_usage.csv`, and corrected this README.
+- **Security, Parsing & Precision Gaps**: Earlier code missed `UnicodeDecodeError`/`csv.Error`/`RecursionError`/huge-int `ValueError`, accepted non-standard JSON `NaN`/`Infinity`, duplicate JSON keys, duplicate required CSV columns, underscores (`1_000`), and control characters (log/stdout injection). It also suffered 28-digit Decimal rounding in `format_number()` and comparisons, exponent DoS (`1e10000`/`1e-10000`), Python 3.9 vs 3.11+ `fromisoformat()` mismatch, and `int()` 4300-digit crashes in `rule_id_sort_key()`. Hardened all of these with minimal changes and regression tests.
+- **Initial Plan Gaps**: Replaced float division with exact `Decimal` cross-multiplication, downgraded row-level CSV errors/duplicates to `stderr` warnings so valid hosts still evaluate, enforced `lookback_days` minimum transitions, and added numeric-aware rule ID sorting.
