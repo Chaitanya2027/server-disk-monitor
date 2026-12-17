@@ -14,6 +14,14 @@ python alerts.py disk_usage.csv rules.json
 python -m unittest discover -s tests -v
 ```
 
+On Windows Command Prompt (switching from another drive to your local clone):
+
+```cmd
+cd /d E:\CLI_based\server-disk-monitor
+python alerts.py disk_usage.csv rules.json
+python -m unittest discover -s tests -v
+```
+
 ## Key Design Decisions
 
 - **Exact Arithmetic**: Uses `decimal.Decimal` cross-multiplication (`used_gb * 100 >= threshold_pct * total_gb`, etc.) inside a 500-digit `localcontext` with strict magnitude/precision bounds to prevent IEEE-754 float drift, silent 28-digit Decimal rounding, overflow, and DoS.
