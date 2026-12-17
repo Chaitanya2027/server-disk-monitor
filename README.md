@@ -22,13 +22,14 @@ python -m unittest discover -s tests -v
 
 ## AI Assistant Usage
 
-- **Tools Used**: ChatGPT (initial brainstorming), Gemini (plan review & initial code), and Google Antigravity (testing, end-to-end audit, hardening, and PDF verification).
+- **Tools Used**: ChatGPT (initial brainstorming & audit checklist), Gemini (plan review & initial code), and Google Antigravity (testing, end-to-end audit, hardening, and PDF verification).
 - **Prompts in Brief** (cleaned up for clarity):
   1. *"Read this assessment brief and tell me what actually needs to be built, what the rules mean, and how to keep it simple."* (ChatGPT)
   2. *"Check whether ChatGPT's plan misses anything from the brief, and give me the folder structure and initial code."* (Gemini)
   3. *"Run and audit the project for edge cases like out-of-order dates, bad CSV rows, precision issues, and rule sorting, and add tests."* (Antigravity)
   4. *"Check if everything matches the PDF brief's exact output format and requirements, and fix any mismatches."* (Antigravity)
-  5. *"Do a full end-to-end audit covering bugs, input validation, security, error handling, accuracy, quality, performance, testing, CLI, and docs; fix genuine issues without changing intended behavior."* (Antigravity)
+  5. *"Since AI-generated code often has hidden issues, give me a comprehensive checklist of bugs, security risks, and code quality problems to pass to my coding agent so it can fix them without breaking functionality."* (ChatGPT)
+  6. *"Do a full end-to-end audit covering bugs, input validation, security, error handling, accuracy, quality, performance, testing, CLI, and docs; fix genuine issues without changing intended behavior."* (Antigravity)
 
 ## What the AI Got Wrong & What I Changed
 
